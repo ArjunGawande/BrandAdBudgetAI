@@ -1,316 +1,162 @@
-# Are the Campaigns Working? — Campaign Budget Agent
+# BrandAdBudgetAI
 
-An AI agent that tells a marketing agency **where each client's next dollar should go**.
-Built for **HackerRank Orchestrate, December 2026 edition** (24-hour AI-agent hackathon).
+An AI agent that decides **where a brand's next ad dollars should go, and when not to spend them at all.**
 
-For each of 500 client requests across 30 campaigns (IKEA, Target, Starbucks, Apple, Nike, Stripe, GitHub and more),
-the agent decides **which ads to fund, where to run them and how much to spend**, while respecting the client's
-budget, eligibility rules, spend caps and a limit on a second "safety" metric (returns, uninstalls, cancellations…).
-It also analyses completed A/B tests, suggests creative edits backed by evidence, proposes future tests,
-and explains every decision.
+It reads campaign data, filters out anything it isn't allowed or able to trust, splits the budget across ads and markets, and backs every decision with record IDs. A separate evaluator re-checks every answer against the raw data.
 
----
-
-## Table of contents
-
-1. [The problem in one minute](#the-problem-in-one-minute)
-2. [Results](#results)
-3. [How the agent works](#how-the-agent-works)
-4. [Where AI is used and where code is used](#where-ai-is-used-and-where-code-is-used)
-5. [The allocation algorithm](#the-allocation-algorithm)
-6. [Worked example (Starbucks)](#worked-example-starbucks)
-7. [A/B tests: analysed vs proposed](#ab-tests-analysed-vs-proposed)
-8. [The evaluator](#the-evaluator)
-9. [Dataset](#dataset)
-10. [Output format](#output-format)
-11. [Setup and run](#setup-and-run)
-12. [Project structure](#project-structure)
-13. [Design decisions](#design-decisions)
-14. [Limitations and next steps](#limitations-and-next-steps)
+> Built on a **simulated** challenge dataset. Brand names (Nike, Apple, IKEA…) are fictional examples, not real campaign data.
+>
+> **Core idea:** deterministic Python for everything that must be exact, an LLM only where judgment or language is needed, and an evaluator to check both.
 
 ---
 
-## The problem in one minute
+## The problem
 
-It's budget review day at a marketing agency. One ad gets the most clicks, another brings in cheaper orders,
-and a third market's results are still coming in. Each client request gives:
+30 brands send **500 budget requests** like *"We have $10,000 for sign-ups. Where should it go?"* For each one the agent returns:
 
-| Input | Example |
+| Output | Meaning |
 |---|---|
-| Budget to spend | `$180` |
-| Decision date (`as_of`) | Only evidence available by this date may be used |
-| Primary objective | Lowest cost per outcome · highest net value · most confirmed outcomes |
-| Secondary limit | e.g. seven-day uninstall rate **≤ 10%** |
-| Free-text question | "Divide the $180 using the completed Boston comparison… propose an opening-shot test with a timestamp." |
-
-The agent must return a plan: allocations, unallocated budget, the metrics behind the decision,
-creative recommendations, A/B comparisons, evidence references and a rationale.
-**Spending that the evidence doesn't support stays unallocated.**
-
-| Objective | Requests |
-|---|---|
-| Lowest cost per outcome | 418 |
-| Highest net value | 52 |
-| Most confirmed outcomes | 30 |
-
----
+| `allocations_json` | Ad + market slot + dollars |
+| `unallocated_budget_usd` | Money deliberately not spent (often the right answer) |
+| `decision_metrics_json` | Main metric + protected "guardrail" metric, with status and pass/fail |
+| `creative_recommendations_json` | Optional creative edit tied to a video timestamp or copy line |
+| `comparisons_json` | Analysed A/B test, or a proposed test with cost and `fits_budget` |
+| `evidence_refs_json` | Every record ID used |
+| `rationale` | 2–4 sentence explanation |
 
 ## Results
 
-Measured on the 37 sample requests that come with worked plans:
-
 | Check | Matched |
 |---|---|
-| Funded ad + placement pairs | **37 / 37** |
-| Allocation amounts (USD) | **37 / 37** |
-| Unallocated budget | **37 / 37** |
+| 37 worked examples: funded ad + slot pairs / amounts / unallocated budget | **37/37** each |
+| 500 requests: evaluator evidence, reasoning and decision checks | **500/500** |
 
-On the 500 scored requests the evaluator's evidence, reasoning and decision checks pass for **500 / 500** cases
-(see `code/evaluation/evaluation.md` after a run).
+**Worked example:** *Split $180 for the lowest cost per first app order, seven-day uninstalls ≤ 10%, decision date 2026-06-05.*
 
----
+| Slot | Ad | Cost / order | Uninstalls | Decision |
+|---|---|---|---|---|
+| Boston (cap $70) | Video | **$6** | 12% | ❌ fails the 10% limit, even though it's cheapest |
+| Boston | Text | $9 | 4% | ✅ **$55** (ad limit) |
+| Seattle (cap $110) | Video | **$6** | 3% | ✅ **$110** (slot cap) |
+| Seattle | Text | $10 | settles 06-08 | ⏳ pending at cutoff |
 
-## How the agent works
+**Plan:** $55 + $110, **$15 unallocated**. Video segments show 00:03–00:04 gets the most CTA clicks, so the agent proposes a test cut that opens with it. This matches the worked plan exactly.
+
+## The data
+
+| Table | Rows | Holds |
+|---|---:|---|
+| marketing requests (+ 37 worked samples) | 500 | Budget, objective, guardrail limit, `as_of` date |
+| campaign briefs | 30 | Goal, audience, constraints per brand |
+| ads / media | 221 / 88 | Own + rival ads; images and videos |
+| case scopes | 1,239 | Market slots (country, platform, OS, language, age), eligibility, spend cap |
+| ad limits | 792 | Spend caps per ad (some outdated or provisional) |
+| delivery report | 2,155 | Impressions, clicks, spend |
+| outcome reports | 4,571 | Conversions, each with a `settles_on` date |
+| secondary reports | 2,193 | Guardrail metric numerator/denominator |
+| A/B tests | 210 | 98 completed tests, what changed vs held fixed |
+| video segments | 594 | Retention and CTA clicks per segment |
+
+The dataset isn't included. Place it in `dataset/` to run.
+
+## The traps and how they're handled
+
+| Trap | Handling (in code) |
+|---|---|
+| Results not final by the decision date | Only reports up to `as_of`. Later `settles_on` means **pending**, so there's no look-ahead leakage |
+| Ineligible market slot | Rejected |
+| Outdated or provisional spend limit | Latest limit in force at `as_of`, skipping *provisional / superseded* rows |
+| Guardrail fails or isn't settled | Not funded, even if it's the cheapest |
+| Weak evidence | Needs confirmed outcomes + any minimum in the request, otherwise left unallocated |
+| A/B test changed several things | Compare whole arms. Report what varied vs held fixed |
+| Rival (peer) ads | Never funded |
+| Test with prices | Arms + fees checked against unallocated budget |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    REQ(["500 requests<br/>8 threads"]) --> UND["Understand request<br/>LLM"]
+    DATA[("dataset/<br/>SQLite, CSV")] --> MET
+    UND --> MET["Metrics + filters<br/>Python"] --> ALLOC["Greedy allocator<br/>Python"] --> AB["A/B + video stats<br/>Python"] --> WR["Plan writer<br/>LLM"] --> OUT[/"output.csv"/]
+    UND -.-> LLM["LLM client<br/>cache, retries, cost"]
+    WR -.-> LLM
+    OUT --> EV["Evaluator<br/>hard checks + LLM judge"] --> REP[/"evaluation.md<br/>usage_report.md"/]
+    EV -.-> LLM
+```
+
+**Per request:**
 
 ```mermaid
 flowchart TD
-    A[Load data<br/>requests, briefs, 8 SQLite tables, media] --> B
-    subgraph PER_REQUEST[For each of the 500 requests]
-        B[1. Understand the request<br/><b>LLM</b>] --> C[2. Gather evidence<br/><b>code tools</b>]
-        C --> D[3. Compute metrics<br/><b>code</b>]
-        D --> E[4. Filter and rank options<br/><b>code</b>]
-        E --> F[5. Allocate within caps<br/><b>code</b>]
-        F --> G[6. Analyse completed A/B tests<br/><b>code</b>]
-        G --> H[7. Write creative ideas, test plans, rationale<br/><b>LLM</b>]
-        H --> I[8. Save one row to output.csv]
-    end
-    I --> J[Evaluator<br/>code checks + LLM judge]
-    J --> K[evaluation.md + usage_report.md]
+    A(["Request"]) --> B["Load scopes and deliveries up to as_of"]
+    B --> C["LLM: question + brief to constraints JSON"]
+    C --> D["Cost per outcome + guardrail rate from settled data"]
+    D --> E{"Eligible, confirmed,<br/>guardrail passes,<br/>meets constraints?"}
+    E -- No --> R["Reject with reason"]
+    E -- Yes --> F["Rank by objective, fill greedily<br/>within scope cap + latest ad limit"]
+    F --> G["Leftover to unallocated"]
+    G --> H["A/B + video segment stats"]
+    H --> I["LLM: creative ideas, tests, rationale"]
+    I --> J[/"Row in output.csv + trace"/]
 ```
 
-### Step by step
-
-| # | Step | What happens |
+| Step | By | Why |
 |---|---|---|
-| 1 | **Understand** | The LLM reads the question and the campaign brief and returns structured constraints as JSON: minimum confirmed outcomes before funding an unproven option, a maximum cost per outcome, ads to exclude or restrict to, "fund at most one option", contribution values per outcome, test prices and deadlines, and whether a test or creative idea is requested. |
-| 2 | **Gather evidence** | Tools follow the IDs: `case_id → case_scopes → scope_id → delivery_report → delivery_id → outcome / secondary reports, A/B tests, video segments`, and `ad_id → ads + media`. Only records reported on or before `as_of` are used. |
-| 3 | **Compute metrics** | Per ad and placement: total spend, confirmed outcomes, cost per outcome, secondary rate (numerator / denominator), and whether each value is `confirmed`, `pending` or `unavailable` at the cutoff. |
-| 4 | **Filter and rank** | Drop options that are ineligible, have no settled outcomes, fail or haven't settled the secondary limit, or break a constraint from step 1. Rank the rest by the client's objective. |
-| 5 | **Allocate** | Fund the best option up to the smallest of: money left, the placement's cap, and the ad's current spend limit. Repeat. Whatever is left stays unallocated. |
-| 6 | **A/B analysis** | For each completed comparison touching this case, compute both arms' primary and secondary results from their own delivery records. |
-| 7 | **Write** | The LLM turns the evidence into creative recommendations (citing timestamps, image details or copy lines), proposed tests with a decision rule, and a short rationale. |
-| 8 | **Save** | One row per request with the 8 required columns; a full trace per case goes to `code/evaluation/traces/`. |
+| Parse the free-text request | **LLM** | Every request is worded differently |
+| Metrics, filters, spend limits, allocation, A/B stats | **Code** | Math and rules must be exact |
+| Creative ideas, test proposals, rationale | **LLM** | Language and judgment, using only numbers the code computed |
+| Checking answers | **Code + LLM judge** | Facts by code, reasoning by a model |
 
----
+**Ranking:** `cost_per_outcome` (lowest first), `max_confirmed_outcomes` (most per dollar), or `net_value` (value per outcome minus incentive, per dollar; non-positive is dropped).
 
-## Where AI is used and where code is used
+## Evaluator
 
-The split is deliberate: **AI for reading and judgment, code for anything with numbers.**
-Arithmetic, caps and limits must be exact, so they are never left to the model.
+`code/evaluation/main.py` runs after the agent:
 
-| Task | Done by | Why |
-|---|---|---|
-| Reading free-text questions and briefs | LLM | 500 differently worded questions with request-specific rules |
-| Interpreting messy text fields (limit reasons, test notes) | LLM + code | Wording like "Earlier provisional quote… superseded" |
-| Joining IDs, filtering by date, summing spend and outcomes | Code | Must be exact and reproducible |
-| Cost per outcome, secondary rates, limit checks | Code | Must be exact |
-| Ranking and allocating the budget | Code | Deterministic, auditable, never over budget |
-| Creative recommendations and proposed tests | LLM | Needs judgment over copy, video engagement and results |
-| Rationale | LLM | Plain-English explanation for the client |
-| Auditing the plan | Code + LLM judge | Hard checks plus a "does the reasoning match the evidence?" review |
+- **Sample match:** pairs, amounts and unallocated budget vs the 37 worked plans.
+- **Decision:** allocated + unallocated = budget. Every funded slot is eligible, under its caps, and has a settled, passing guardrail.
+- **Evidence and reasoning:** funded ads really delivered before `as_of`. Refs present. Flags recomputed. Comparison IDs exist.
+- **LLM judge** (optional): is the rationale supported by the metrics?
 
----
+Verdict per request: **PASS**, **WARN** (judge only) or **FAIL** (a hard check failed). The token and cost report goes to `usage_report.md`.
 
-## The allocation algorithm
+## LLM client
 
-A greedy, best-first fill within caps:
+`code/llm.py` uses the standard library only. It supports **Anthropic, OpenAI or Gemini** (whichever key is set), JSON-only responses, a disk cache keyed by SHA-256, 3 retries with back-off, thread-safe token and cost tracking, and an offline fallback when no key is set.
 
-```text
-candidates = every (ad, placement) pair that ran before as_of
-remove pairs that are:
-    - in an ineligible placement
-    - without confirmed outcomes at the cutoff
-    - failing (or not yet settled on) the secondary limit
-    - breaking a request rule (minimum outcomes, max cost, excluded ads, …)
-score the rest:
-    cost_per_outcome        -> spend / outcomes            (lower is better)
-    net_value               -> (value - incentive) / cost_per_outcome - 1   (higher is better, must be > 0)
-    max_confirmed_outcomes  -> outcomes / spend            (higher is better)
-for each pair, best first:
-    amount = min(money left, placement cap left, ad spend limit in force at as_of)
-    fund it, subtract from money left and placement cap
-unallocated = money left
-```
+## Concepts in one table
 
-**Ad spend limits:** when several limits exist for the same ad and placement, the agent uses the latest one in
-force at `as_of`, preferring signed/current clearances over provisional, earlier or future-window entries.
-
----
-
-## Worked example (Starbucks)
-
-> *"Divide the $180 using the completed Boston comparison and the Seattle reports visible at cutoff…"*
-> Decision date 2026-06-05 · goal: lowest cost per first app order · seven-day uninstalls ≤ 10%
-
-| Placement | Ad | Spend | Orders | Cost / order | Uninstalls | Decision |
-|---|---|---|---|---|---|---|
-| Boston (cap $70) | Video `ad_13` | $72 | 12 | **$6** | 3/25 = **12%** | ❌ fails the 10% limit |
-| Boston | Text `ad_12` | $72 | 8 | $9 | 1/25 = 4% | ✅ funded, **$55** (ad limit) |
-| Seattle (cap $110) | Video `ad_13` | $90 | 15 | **$6** | 1/30 = 3% | ✅ funded, **$110** (placement cap) |
-| Seattle | Text `ad_12` | $90 | 9 | $10 | report settles 06-08 | ⏳ pending at cutoff |
-
-**Plan:** Boston text $55 + Seattle video $110, **$15 unallocated**.
-Video segment data shows the phone shot at **00:03–00:04** gets the most CTA clicks, so the agent proposes
-testing a cut that opens with it. This matches the official worked plan exactly.
-
----
-
-## A/B tests: analysed vs proposed
-
-The agent never runs experiments; the data is historical and synthetic. A/B tests appear in two ways:
-
-| Type | Source | What the agent does |
-|---|---|---|
-| **Analysed** | 98 completed comparisons in `ab_tests.sqlite` | Reports both arms' primary and secondary results, which arm met the limit, and what was held fixed. Credits a single element only when the test isolated it. |
-| **Proposed** | Written by the agent | A plan for the client to run later: arms, what varies, what is held fixed, and the decision rule. If prices are given, it adds the estimated cost and whether it fits the budget left after rollout. It never changes today's allocation. |
-
----
-
-## The evaluator
-
-`code/evaluation/main.py` checks every case from evidence retrieval to the final decision:
-
-| Area | Checks |
+| Concept | In one line |
 |---|---|
-| **Sample accuracy** | Funded pairs, amounts and unallocated budget vs the 37 worked plans |
-| **Evidence** | Funded pairs exist in the case's scopes and delivered before `as_of`; evidence refs are present |
-| **Reasoning** | `meets_limit` flags recomputed from values; analysed comparisons reference real comparison IDs; optional LLM judge checks the rationale against the metrics |
-| **Decision** | Allocations + unallocated = budget; nothing over budget; eligible placements only; placement caps and ad limits respected; every funded pair passes the secondary limit on settled data |
-
-It writes one verdict per scored `case_id` (PASS / WARN / FAIL) to `code/evaluation/evaluation.md`
-and the token and cost report to `code/evaluation/usage_report.md`.
-
----
-
-## Dataset
-
-The dataset is provided by HackerRank in the
-[starter repository](https://github.com/interviewstreet/hackerrank-orchestrate-december26) and is not
-included here. Copy its `dataset/` folder into the repository root before running.
-
-| File | Rows | Contents |
-|---|---|---|
-| `marketing_requests.csv` | 500 | Scored requests |
-| `sample_marketing_requests.csv` / `sample_output.csv` | 37 / 37 | Sample requests and worked plans |
-| `campaign_briefs/` | 30 | Goal, audience, qualifying outcome, budget, deadline |
-| `case_scopes.sqlite` | 1,239 | Markets, audiences, placements, eligibility, caps |
-| `ad_limits.sqlite` | 792 | Ad-specific spend limits |
-| `ads.sqlite` + `media/` | 221 ads, 88 files | Copy, CTA, images and videos (client + peer) |
-| `delivery_report.sqlite` | 2,155 | Impressions, clicks, spend per delivery |
-| `outcome_reports.sqlite` | 4,571 | Funnel and outcome counts with settlement dates |
-| `secondary_reports.sqlite` | 2,193 | Secondary metric counts and review windows |
-| `ab_tests.sqlite` | 210 | 98 completed comparisons and their arms |
-| `video_segment_metrics.sqlite` | 594 | Playback and CTA clicks per video timestamp range |
-
----
-
-## Output format
-
-`output.csv` has one row per request:
-
-| Column | Contents |
-|---|---|
-| `case_id` | Request ID |
-| `allocations_json` | `[{"ad_variant_id","scope":{"scope_id"},"allocation_usd"}]` |
-| `unallocated_budget_usd` | Budget left after rollout allocations |
-| `decision_metrics_json` | Primary and secondary metric per option, with status, operator, limit and `meets_limit` |
-| `creative_recommendations_json` | Keep / edit / new creative, element, change, reference (timestamp, image detail, copy line) |
-| `comparisons_json` | Analysed tests (`status: analyzed`) and proposed tests (`status: proposed`, `decision_rule`, cost fields) |
-| `evidence_refs_json` | Source IDs and what each supports |
-| `rationale` | How the plan fits the goal, budget and secondary limit |
-
----
-
-## Setup and run
-
-**Requirements:** Python 3.10+ and `pandas`. The LLM client uses plain HTTPS, so no SDKs are needed.
-
-```bash
-pip install pandas
-```
-
-Set **one** API key. The provider is picked automatically.
-
-```powershell
-# PowerShell
-$env:ANTHROPIC_API_KEY = "..."      # or OPENAI_API_KEY / GEMINI_API_KEY
-$env:LLM_MODEL = "claude-haiku-5-5" # optional model override
-```
-
-```bash
-# bash
-export ANTHROPIC_API_KEY=...
-```
-
-Run from the repository root:
-
-```bash
-python code/main.py --sample        # 37 sample requests -> code/evaluation/sample_predictions.csv
-python code/main.py                 # 500 scored requests -> output.csv
-python code/evaluation/main.py      # -> code/evaluation/evaluation.md, usage_report.md
-```
-
-Useful flags: `--limit 20` for a quick partial run, `--workers 8` for parallel requests.
-
-Without an API key the pipeline still runs end to end using a simple offline fallback for the language steps,
-which is useful for testing the maths. Use an LLM for real runs.
-
----
-
-## Project structure
-
-```text
-.
-├── code/
-│   ├── main.py               # agent: tools, metrics, allocation, plan writing, CLI
-│   ├── llm.py                # Anthropic / OpenAI / Gemini client with caching and token tracking
-│   ├── README.md             # short run guide
-│   └── evaluation/
-│       ├── main.py           # evaluator
-│       ├── evaluation.md     # generated: one verdict per case
-│       ├── usage_report.md   # generated: tokens and cost
-│       └── traces/           # generated: per-case agent traces
-├── dataset/                  # from the HackerRank starter repo (not committed)
-└── output.csv                # generated submission file (not committed)
-```
-
----
-
-## Design decisions
-
-- **Code owns the numbers.** Cost per outcome, rate checks, caps and the split are deterministic, so the plan is
-  never over budget or over a cap, and every number traces back to a record ID.
-- **Settled evidence only.** A result counts only if it was reported and settled by `as_of`. Anything later is
-  reported as `pending` and never funded.
-- **Safety limit beats price.** The cheapest option is rejected if it breaks the secondary limit.
-- **Unspent is a valid answer.** If nothing safe and proven remains, money stays unallocated, and the rationale
-  says what would change that.
-- **Proven ads get the money; new ideas get a test plan.** Allocations go only to ad + placement pairs with
-  results; creative ideas become proposed tests for later.
-- **Cheap and fast.** One small model, two calls per request, response caching and parallel workers.
-
----
+| Look-ahead bias | Use only what was known at decision time |
+| Guardrail metric | Optimise one number without breaking another |
+| Confounding (A/B) | Change 3 things at once and you can't credit any single one |
+| Abstention | With weak evidence, not spending is a valid decision (~23% unspent in the worked examples) |
+| Grounding | Every claim cites a record ID, so it can be audited |
+| LLM-as-a-judge | A second model checks the reasoning that code can't |
 
 ## Limitations and next steps
 
-- Images and videos are currently described to the LLM through ad copy, media paths and video segment metrics;
-  adding a vision model to inspect frames and images directly would strengthen creative recommendations.
-- Ad-limit selection uses the latest limit in force with a preference for signed clearances; some edge-case
-  wording may need the LLM to arbitrate.
-- Peer benchmarks are excluded from funding and used only as context; a stricter comparability check (goal,
-  audience, measurement window) would make peer-based ideas more reliable.
-- Proposed test feasibility (sample size, delivery plus reporting time) could be computed rather than described.
+- Images and videos reach the LLM only as ad copy, media paths and segment metrics. A vision model could inspect frames directly.
+- Spend-limit selection is rule-based. Unusual wording may need the LLM to arbitrate.
+- Peer ads are context only. A stricter comparability check (goal, audience, window) would help.
+- Test feasibility (sample size, delivery and reporting time) could be computed, not just described.
 
----
+## Run
 
-*Performance figures in the dataset are synthetic and provided by HackerRank for the challenge.*
+```bash
+pip install pandas
+export ANTHROPIC_API_KEY=...          # or OPENAI_API_KEY / GEMINI_API_KEY (PowerShell: $env:ANTHROPIC_API_KEY="...")
+
+python code/main.py --sample          # 37 worked examples
+python code/main.py                   # 500 requests -> output.csv
+python code/evaluation/main.py        # -> evaluation.md, usage_report.md
+```
+
+```
+code/
+├── main.py              # agent: data store, Agent.plan(), CLI
+├── llm.py               # LLM client: providers, cache, retries, cost
+└── evaluation/main.py   # evaluator: sample check, hard checks, LLM judge
+```
