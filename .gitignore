@@ -1,0 +1,10 @@
+log.txt
+output.csv
+*.zip
+code/.cache/
+code/evaluation/traces/
+code/evaluation/usage*.json
+__pycache__/
+.venv/
+venv/
+.env
